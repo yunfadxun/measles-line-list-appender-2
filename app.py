@@ -1,37 +1,26 @@
 """Updater Database Linelist Provinsi (Campak/Rubella) - W41 sebagai database dasar.
 
-Apa yang berubah dibanding versi sebelumnya
-  * File yang template-nya "ditarik" sampai baris 1.048.576 (mis. NTB, Banten) sekarang
-    dibaca per baris dan BERHENTI setelah 30 baris berturut-turut tanpa data inti
-    (EPID, Kabupaten, Nama Kasus, Tgl Terima, Tgl Investigasi, Sumber Laporan semuanya kosong).
-    Lebar kolom dibatasi (A:BH) sehingga cell nyasar di kolom jauh (AY, XFD) tidak ikut terbaca.
-  * Kolom hasil mengikuti file "Data Line" terbaru (A:AV, 46 kolom bernama, nama & urutan sama). Kolom lain
-    di file provinsi (mis. "Tgl Meninggal", "Investigasi Adekuat", "Shipment") tidak diambil. Nama kolom provinsi yang berbeda-beda
-    ("Gejala Batuk" -> "Batuk", "Tanggal Mulai Rash (Tidak Boleh Kosong)" -> "Tanggal Mulai Rash",
-    dst.) dicocokkan otomatis.
-  * Provinsi dibaca dari blok judul sheet ("Provinsi : NUSA_TENGGARA_BARAT"), lalu kolom
-    Provinsi, lalu nama file, lalu dipilih manual. Kolom "Provinsi (Otomatis)" yang kosong
-    diisi dengan provinsi file tersebut.
-  * Update mingguan: unggah data gabungan minggu lalu sebagai data dasar, lalu file baru.
-    Semua baris lama milik provinsi yang mengirim file terbaru DIGANTI utuh; provinsi lain tetap.
-  * Kolom "No" dinomori ulang 1..N saat unduh.
+PERBAIKAN (versi ini)
+ * Tanggal hilang: pola regex pembaca tanggal sebelumnya rusak (bagian "[-/.](...)"
+   ikut terhapus saat kode disalin dari tampilan chat, karena dianggap link markdown).
+   Akibatnya SEMUA tanggal berbentuk teks (dd/mm/yyyy, yyyy-mm-dd dari CSV, dd-mm-yyyy
+   dari NAR) dianggap tidak valid lalu dikosongkan. Pola regex sekarang disusun dari
+   variabel _SEP sehingga aman walaupun disalin ulang.
+ * Tanggal yang benar-benar tidak terbaca TIDAK lagi dikosongkan secara default
+   (lihat KOSONGKAN_TANGGAL_INVALID). Teks aslinya dipertahankan dan dicatat di kolom
+   "Catatan Normalisasi Tanggal".
+ * Mendukung tanggal + jam ("15/03/2026 00:00"), serial Excel dalam bentuk teks ("46100"),
+   numpy datetime64, dan NaT tidak lagi dianggap tanggal.
+ * Normalisasi tanggal jauh lebih cepat (tidak lagi memakai df.iloc per baris).
+ * Flag "Rash tidak valid" tetap muncul walaupun nilainya sudah dikosongkan.
 
-Langkah 3 - NAR (baru)
-  * Unggah file tarikan aplikasi NAR (.xls bergaya HTML / .xlsx / .csv). Dari NAR yang punya ~70 kolom,
-    HANYA kolom yang setara dengan 46 kolom Data Line yang diambil (nama NAR dipetakan ke nama Data Line).
-  * Semua baris NAR tetap diolah. Tgl Mulai Rash kosong/tidak valid/tahun < RASH_MIN_YEAR hanya menjadi warning.
-  * Baris NAR di-APPEND di sheet yang sama (di bawah data provinsi). Satu kolom tambahan "Sumber Data"
-    (tepat setelah 46 kolom) berisi "NAR" untuk baris dari NAR dan "Excel Provinsi" untuk baris lainnya.
-  * Data NAR tidak ikut "mengganti data per provinsi": NAR diganti utuh hanya bila file NAR baru diunggah.
-
-Flag Tanggal Rash (baru)
-  * Kolom "Flag Tgl Rash" (tepat setelah "Sumber Data") dihitung ulang setiap kali hasil disusun, untuk baris
-    data dasar, file provinsi, maupun NAR. Tidak ada baris yang dibuang; baris hanya ditandai:
-      - "Rash < 2026"       : tahun Tanggal Mulai Rash lebih kecil dari RASH_MIN_YEAR
-      - "Rash kosong"       : Tanggal Mulai Rash kosong / "-" / placeholder
-      - "Rash tidak valid"  : isinya teks yang tidak terbaca sebagai tanggal (mis. "YA", "#VALUE!", "23/042026")
-    Baris yang aman dibiarkan kosong. Flag lama dari data dasar diabaikan dan dihitung ulang.
-  * Ringkasan jumlah flag per provinsi ditampilkan di layar, dan ada unduhan khusus "baris ter-flag".
+Ringkasan fitur (sama seperti sebelumnya)
+ * File provinsi dibaca streaming, berhenti setelah STOP_AFTER_BLANK baris kosong inti.
+ * Kolom hasil mengikuti file "Data Line" (A:AV, 46 kolom).
+ * Provinsi dari judul sheet -> kolom Provinsi -> nama file -> pilih manual.
+ * Provinsi yang mengirim file baru DIGANTI utuh; provinsi lain tetap.
+ * Langkah 3 NAR: di-append dengan kolom "Sumber Data" = "NAR".
+ * Kolom "Flag Tgl Rash" dihitung ulang setiap kali hasil disusun.
 """
 import codecs
 import gc
@@ -46,6 +35,7 @@ from datetime import date, datetime, timedelta
 from functools import lru_cache
 from html.parser import HTMLParser
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 from openpyxl import load_workbook
@@ -54,56 +44,58 @@ from openpyxl import load_workbook
 # Pengaturan
 # ----------------------------------------------------------------------------
 SHEET_NAME = "List Kasus"
-HEADER_TOP_ROW = 9        # baris judul kelompok (Laporan, Identitas Kasus, ...)
-HEADER_SUB_ROW = 10       # baris nama kolom
-FIRST_DATA_ROW = 12       # baris 11 = nomor kolom (1,2,3,...), data mulai baris 12
-MAX_COL = 60              # baca maksimal sampai kolom BH (cell nyasar di luar ini diabaikan)
-STOP_AFTER_BLANK = 30     # berhenti setelah sekian baris berturut-turut tanpa data inti
+HEADER_TOP_ROW = 9      # baris judul kelompok (Laporan, Identitas Kasus, ...)
+HEADER_SUB_ROW = 10     # baris nama kolom
+FIRST_DATA_ROW = 12     # baris 11 = nomor kolom (1,2,3,...), data mulai baris 12
+MAX_COL = 60            # baca maksimal sampai kolom BH
+STOP_AFTER_BLANK = 30   # berhenti setelah sekian baris berturut-turut tanpa data inti
 EXCEL_MAX_DATA_ROWS = 1_048_575
 EXCEL_EPOCH = datetime(1899, 12, 30)
 DATE_DISPLAY_FORMAT = "dd/mm/yyyy"
 DATE_ISSUE_COL = "Catatan Normalisasi Tanggal"
 
+# False = teks tanggal yang tidak terbaca DIPERTAHANKAN apa adanya (tidak hilang).
+# True  = dikosongkan (kolom tanggal hanya berisi tanggal asli), teks asli tetap dicatat.
+KOSONGKAN_TANGGAL_INVALID = False
+
 MONTH_NAMES = {
-    "januari":1,"jan":1,"january":1,
-    "februari":2,"feb":2,"february":2,
-    "maret":3,"mar":3,"march":3,
-    "april":4,"apr":4,
-    "mei":5,"may":5,
-    "juni":6,"jun":6,"june":6,
-    "juli":7,"jul":7,"july":7,
-    "agustus":8,"agu":8,"ags":8,"agt":8,"aug":8,"august":8,
-    "september":9,"sep":9,"sept":9,
-    "oktober":10,"okt":10,"oct":10,"october":10,
-    "november":11,"nov":11,
-    "desember":12,"des":12,"dec":12,"december":12,
+    "januari": 1, "jan": 1, "january": 1,
+    "februari": 2, "feb": 2, "february": 2, "pebruari": 2, "peb": 2,
+    "maret": 3, "mar": 3, "march": 3,
+    "april": 4, "apr": 4,
+    "mei": 5, "may": 5,
+    "juni": 6, "jun": 6, "june": 6,
+    "juli": 7, "jul": 7, "july": 7,
+    "agustus": 8, "agu": 8, "ags": 8, "agt": 8, "aug": 8, "august": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "oktober": 10, "okt": 10, "oct": 10, "october": 10,
+    "november": 11, "nov": 11, "nop": 11, "nopember": 11,
+    "desember": 12, "des": 12, "dec": 12, "december": 12,
 }
 DATE_EMPTY_WORDS = {
     "", "-", "/", ",", "0", "tidak", "tidak ada", "tidak diambil",
     "tidak ambil spesimen", "tidak diambil spesimen", "tidak diperiksa lab",
 }
 
-RASH_MIN_YEAR = 2026      # batas flag Tanggal Mulai Rash (tahun < ini di-flag); NAR: juga untuk warning
-SOURCE_COL = "Sumber Data"        # kolom tambahan (tepat setelah 46 kolom Data Line)
-SOURCE_PROV = "Excel Provinsi"    # isi kolom untuk baris dari file Excel provinsi
-SOURCE_NAR = "NAR"                # isi kolom untuk baris dari NAR
-
+RASH_MIN_YEAR = 2026          # batas flag Tanggal Mulai Rash (tahun < ini di-flag)
+SOURCE_COL = "Sumber Data"    # kolom tambahan (tepat setelah 46 kolom Data Line)
+SOURCE_PROV = "Excel Provinsi"
+SOURCE_NAR = "NAR"
 RASH_COL = "Tanggal Mulai Rash"
-FLAG_COL = "Flag Tgl Rash"        # kolom tambahan (tepat setelah 'Sumber Data'); dihitung ulang tiap unduh
+FLAG_COL = "Flag Tgl Rash"
 FLAG_LT = f"Rash < {RASH_MIN_YEAR}"
 FLAG_BLANK = "Rash kosong"
 FLAG_INVALID = "Rash tidak valid"
 FLAG_TYPES = [FLAG_LT, FLAG_BLANK, FLAG_INVALID]
 
 HAS_CALAMINE = importlib.util.find_spec("python_calamine") is not None
-BASE_ENGINE = "calamine" if HAS_CALAMINE else "openpyxl"   # untuk membaca data dasar / NAR Excel
+BASE_ENGINE = "calamine" if HAS_CALAMINE else "openpyxl"
 
 PLACEHOLDERS = ("nama kabupaten/kota tidak berdasarkan list / belum diisi", "data belum terisi")
 
 # ----------------------------------------------------------------------------
 # Kolom hasil = kolom pada file "Data Line" (nama & urutan sama)
 # ----------------------------------------------------------------------------
-# (nama di file Data Line). Tanda kurung otomatis memakai teks asli; baris baru -> spasi.
 SRC_COLUMNS = [
     "No", "Nomor EPID", "Status KLB", "Nomor KLB",
     "Sumber Laporan", "Tanggal Terima", "Tanggal Investigasi",
@@ -123,8 +115,7 @@ SRC_COLUMNS = [
     "VitA", "Bepergian dalam 1 bulan terakhir", "Kondisi Kasus",
     "Klasifikasi KLB (Isi jika suspek merupakan kasus KLB)", "Klasifikasi Akhir (Otomatis)",
 ]
-FULL_LAYOUT = list(SRC_COLUMNS)  # susunan kolom hasil = file Data Line (A:AV)
-
+FULL_LAYOUT = list(SRC_COLUMNS)
 PROV_COL = "Provinsi (Otomatis)"
 NO_COL = "No"
 
@@ -146,12 +137,16 @@ def _first_line_key(out_header):
 
 KEY_TO_OUT = {_first_line_key(c): c for c in SRC_COLUMNS}
 SRC_KEYS = list(KEY_TO_OUT)
+
 # variasi penulisan yang mungkin dipakai provinsi lain
 KEY_ALIASES = {
     "pernah terima imunisasi mr saat kampanye": "pernah terima imuniasasi mr saat kampanye",
     "tanggal mulai rash (tidak boleh kosong)": "tanggal mulai rash",
     "komplikasi": "komplikasi (sebutkan)",
     "dirawat di rs": "apakah kasus dirawat di rs?",
+    "tanggal pelacakan": "tanggal investigasi",   # template provinsi (mis. Sumut) memakai 'Pelacakan'
+    "tgl pelacakan": "tanggal investigasi",
+    "tanggal penyelidikan": "tanggal investigasi",
 }
 DATE_KEYS = {k for k in SRC_KEYS if k.startswith("tanggal")}
 CORE_KEYS = ["nomor epid", "sumber laporan", "tanggal terima", "tanggal investigasi",
@@ -165,7 +160,7 @@ for _k, _out in KEY_TO_OUT.items():
     _BASE_LOOKUP.setdefault(_k, _out)
 
 # ----------------------------------------------------------------------------
-# Daftar provinsi (format seperti kolom provinsi di file sumber)
+# Daftar provinsi
 # ----------------------------------------------------------------------------
 PROVINCE_ALIASES = {
     "ACEH": ["nanggroe aceh darussalam", "nad", "di aceh"],
@@ -211,7 +206,7 @@ PROVINCES = list(PROVINCE_ALIASES)
 
 
 # ----------------------------------------------------------------------------
-# Logika inti (tidak bergantung pada Streamlit, mudah diuji)
+# Logika inti (tidak bergantung pada Streamlit)
 # ----------------------------------------------------------------------------
 class SheetNotFound(Exception):
     pass
@@ -298,6 +293,22 @@ def clean_value(v, is_date=False):
     return v
 
 
+# ---- pembacaan tanggal ------------------------------------------------------
+# Pola disusun dari _SEP agar tidak rusak bila kode disalin dari tampilan chat/markdown.
+_SEP = "[-/.]"
+_TIME = r"(?:[ T]+\d{1,2}[:.]\d{2}(?:[:.]\d{2}(?:\.\d+)?)?)?"
+RE_MONTHNAME = re.compile(r"(\d{1,2})[\s/.-]+([A-Za-z]+)[\s/.-]+(\d{2,4})" + _TIME, re.I)
+RE_ISO = re.compile(r"(\d{4})" + _SEP + r"(\d{1,2})" + _SEP + r"(\d{1,2})" + _TIME)
+RE_MISSING_SEP = re.compile(r"(\d{1,2})" + _SEP + r"(\d{1,2})(\d{4})")         # 24/012026, 3/72026
+RE_NUMERIC = re.compile(r"(\d{1,3})" + _SEP + r"(\d{1,2})" + _SEP + r"(\d{2,4})" + _TIME)
+RE_SERIAL_TEXT = re.compile(r"\d{5}(?:\.0+)?")
+
+
+def _is_dt(v):
+    """True untuk datetime asli (bukan NaT)."""
+    return isinstance(v, datetime) and not pd.isna(v)
+
+
 def _valid_date(y, m, d):
     try:
         return datetime(int(y), int(m), int(d))
@@ -314,20 +325,85 @@ def _year4(raw):
     return int(text)
 
 
+@lru_cache(maxsize=200_000)
+def _parse_text_date(original):
+    """Teks -> (tuple kandidat, metode, catatan). Di-cache karena tanggal sering berulang."""
+    low = original.lower()
+    if low in DATE_EMPTY_WORDS:
+        return (), "placeholder", original
+    if low.startswith("#"):
+        return (), "excel-error", original
+    text = re.sub(r"^[,;\s]+", "", original)
+    text = re.sub(r"([/.-])\1+", r"\1", text)
+    text = re.sub(r"\s+", " ", text).strip()
+
+    # Serial Excel tersimpan sebagai teks, mis. "46100"
+    if RE_SERIAL_TEXT.fullmatch(text):
+        n = float(text)
+        if 36526 <= n <= 73050:
+            return (EXCEL_EPOCH + timedelta(days=n),), "excel-serial-text", None
+
+    # Nama bulan Indonesia/Inggris: 15 Maret 2026, 15-Mar-26
+    m = RE_MONTHNAME.fullmatch(text)
+    if m:
+        month = MONTH_NAMES.get(m.group(2).lower())
+        if month:
+            dt = _valid_date(_year4(m.group(3)), month, m.group(1))
+            return ((dt,), "month-name", None) if dt else ((), "invalid", original)
+
+    # ISO: 2026-03-15 / 2026-03-15 00:00:00
+    m = RE_ISO.fullmatch(text)
+    if m:
+        dt = _valid_date(m.group(1), m.group(2), m.group(3))
+        return ((dt,), "iso", None) if dt else ((), "invalid", original)
+
+    # Pemisah hilang: 24/012026 atau 3/72026
+    m = RE_MISSING_SEP.fullmatch(text)
+    if m:
+        dt = _valid_date(m.group(3), m.group(2), m.group(1))
+        return ((dt,), "repaired-missing-separator", original) if dt else ((), "invalid", original)
+
+    # Angka: dd/mm/yyyy (atau mm/dd/yyyy bila jelas)
+    m = RE_NUMERIC.fullmatch(text)
+    if not m:
+        return (), "invalid", original
+    a, b, y = m.groups()
+    try:
+        year = _year4(y)
+    except ValueError:
+        return (), "invalid", original
+    if year < 2000 or year > 2100:
+        return (), "invalid", original
+    a_i, b_i = int(a), int(b)
+    candidates = []
+    for dt in (_valid_date(year, b_i, a_i), _valid_date(year, a_i, b_i)):  # DMY dulu, lalu MDY
+        if dt and dt not in candidates:
+            candidates.append(dt)
+    if not candidates:
+        return (), "invalid", original
+    if len(candidates) == 1:
+        return tuple(candidates), "numeric-unambiguous", None
+    return tuple(candidates), "numeric-ambiguous", original
+
+
 def parse_date_candidates(value):
-    """Return (candidate dates, method, issue). Invalid/placeholders become no candidates."""
-    if value is None or value is pd.NaT or (isinstance(value, float) and value != value):
+    """Return (list kandidat tanggal, metode, catatan)."""
+    if value is None or (isinstance(value, float) and value != value):
         return [], "blank", None
-    if isinstance(value, pd.Timestamp):
-        return [value.to_pydatetime()], "excel-date", None
-    if isinstance(value, datetime):
+    if isinstance(value, np.datetime64):
+        value = pd.Timestamp(value)
+    if isinstance(value, (pd.Timestamp, datetime)):
+        if pd.isna(value):
+            return [], "blank", None
+        if isinstance(value, pd.Timestamp):
+            value = value.to_pydatetime()
         return [value.replace(tzinfo=None)], "excel-date", None
     if isinstance(value, date):
         return [datetime(value.year, value.month, value.day)], "excel-date", None
     if isinstance(value, bool):
         return [], "invalid", str(value)
-    if isinstance(value, (int, float)):
-        number=float(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        number = float(value)
         if number == 0:
             return [], "placeholder", str(value)
         if number.is_integer() and 1900 <= int(number) <= 2100:
@@ -338,145 +414,101 @@ def parse_date_candidates(value):
             except (OverflowError, ValueError):
                 pass
         return [], "invalid", str(value)
-
-    original=re.sub(r"\s+"," ",str(value).strip())
-    low=original.lower()
-    if low in DATE_EMPTY_WORDS or low.startswith("#"):
-        return [], "placeholder" if low in DATE_EMPTY_WORDS else "excel-error", original
-
-    # Remove leading punctuation and normalize common repeated separators.
-    text=re.sub(r"^[,;\s]+", "", original)
-    text=re.sub(r"([/.-])\1+", r"\1", text)
-    text=re.sub(r"\s+", " ", text).strip()
-
-    # Indonesian/English month names.
-    m=re.fullmatch(r"(\d{1,2})[\s/.-]+([A-Za-z]+)[\s/.-]+(\d{2,4})",text,re.I)
-    if m:
-        month=MONTH_NAMES.get(m.group(2).lower())
-        if month:
-            dt=_valid_date(_year4(m.group(3)),month,m.group(1))
-            return ([dt],"month-name",None) if dt else ([],"invalid",original)
-
-    # ISO.
-    m=re.match(r"^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[ T].*)?$",text)
-    if m:
-        dt=_valid_date(m.group(1),m.group(2),m.group(3))
-        return ([dt],"iso",None) if dt else ([],"invalid",original)
-
-    # Repair missing separator in dd/mmyyyy or dd/mmmyyyy, including 24/012026.
-    m=re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})(\d{4})",text)
-    if m:
-        dt=_valid_date(m.group(3),m.group(2),m.group(1))
-        return ([dt],"repaired-missing-separator",original) if dt else ([],"invalid",original)
-
-    # Repair d/myyyy such as 3/72026 or 02/42026.
-    m=re.fullmatch(r"(\d{1,2})[/.-](\d)(\d{4})",text)
-    if m:
-        dt=_valid_date(m.group(3),m.group(2),m.group(1))
-        return ([dt],"repaired-missing-separator",original) if dt else ([],"invalid",original)
-
-    m=re.fullmatch(r"(\d{1,3})[/.-](\d{1,3})[/.-](\d{2,5})",text)
-    if not m:
-        return [],"invalid",original
-    a,b,y=m.groups()
-    try:
-        year=_year4(y)
-    except ValueError:
-        return [],"invalid",original
-    # Reject obvious malformed day/month and implausible year after cautious typo repair.
-    if year < 2000 or year > 2100:
-        return [],"invalid",original
-    a_i,b_i=int(a),int(b)
-    dmy=_valid_date(year,b_i,a_i)
-    mdy=_valid_date(year,a_i,b_i)
-    candidates=[]
-    for dt in (dmy,mdy):
-        if dt and dt not in candidates:
-            candidates.append(dt)
-    if not candidates:
-        return [],"invalid",original
-    if len(candidates)==1:
-        return candidates,"numeric-unambiguous",None
-    return candidates,"numeric-ambiguous",original
+    original = re.sub(r"\s+", " ", str(value).strip())
+    cands, method, issue = _parse_text_date(original)
+    return list(cands), method, issue
 
 
 def choose_date(value, reference=None, prefer_before=False, prefer_after=False):
-    candidates, method, issue=parse_date_candidates(value)
+    candidates, method, issue = parse_date_candidates(value)
     if not candidates:
         return None, method, issue
-    if len(candidates)==1:
-        return candidates[0],method,issue
-    # Ambiguous: use reference and chronology. Otherwise default to DMY candidate (first).
-    pool=list(candidates)
-    if isinstance(reference, datetime):
+    if len(candidates) == 1:
+        return candidates[0], method, issue
+    # Ambigu: pakai tanggal referensi bila ada. Tanpa referensi -> DMY (kandidat pertama).
+    pool = list(candidates)
+    if _is_dt(reference):
         if prefer_before:
-            valid=[d for d in pool if d <= reference]
-            if valid: pool=valid
+            valid = [d for d in pool if d <= reference]
+            if valid:
+                pool = valid
         elif prefer_after:
-            valid=[d for d in pool if d >= reference]
-            if valid: pool=valid
-        pool.sort(key=lambda d: abs((d-reference).days))
-        return pool[0],"ambiguous-by-reference",issue
-    return candidates[0],"ambiguous-default-dmy",issue
+            valid = [d for d in pool if d >= reference]
+            if valid:
+                pool = valid
+        pool.sort(key=lambda d: abs((d - reference).days))
+        if pool[0] == candidates[0]:
+            return pool[0], "ambiguous-dmy", None          # tetap dd/mm, tidak perlu dicatat
+        return pool[0], "ambiguous-by-reference", issue    # dibaca mm/dd, dicatat
+    return candidates[0], "ambiguous-default-dmy", None
+
+
+BEFORE_INV = {"Tanggal Mulai Demam", "Tanggal Mulai Rash"}
+AFTER_RASH = {"Tanggal Ambil Spesimen Serum Darah", "Tanggal Kirim Spesimen Serum Darah ke Lab",
+              "Tanggal Terima Spesimen Serum Darah di Lab", "Tanggal Terima Hasil Spesimen Serum Darah",
+              "Tanggal Ambil Spesimen Urin", "Tanggal Kirim Spesimen Urin"}
 
 
 def normalize_date_columns(df):
-    """Normalize dates in place and remove messy text from date columns.
+    """Normalisasi semua kolom tanggal (in place).
 
-    Invalid values become blank so Excel filters contain only real dates. Original
-    problematic values are retained in DATE_ISSUE_COL for audit.
+    Nilai yang terbaca -> datetime (tampil dd/mm/yyyy di Excel).
+    Nilai yang tidak terbaca -> dipertahankan apa adanya (atau dikosongkan bila
+    KOSONGKAN_TANGGAL_INVALID = True). Semua masalah dicatat di DATE_ISSUE_COL.
     """
-    date_cols=[c for c in df.columns if canon(c).startswith("tanggal")]
-    issues=[[] for _ in range(len(df))]
-    inv="Tanggal Investigasi" if "Tanggal Investigasi" in df.columns else None
-    receive="Tanggal Terima" if "Tanggal Terima" in df.columns else None
+    n = len(df)
+    date_cols = [c for c in df.columns if canon(c).startswith("tanggal")]
+    issues = [[] for _ in range(n)]
+    receive = "Tanggal Terima" if "Tanggal Terima" in df.columns else None
+    inv = "Tanggal Investigasi" if "Tanggal Investigasi" in df.columns else None
+    done = {}
 
-    # Normalize references first. Investigation ambiguity can use receipt date.
-    receive_values=[]
+    def run(col, refs=None, before=False, after=False):
+        raw = df[col].tolist()
+        out = []
+        for i, v in enumerate(raw):
+            ref = refs[i] if refs is not None else None
+            parsed, _method, issue = choose_date(v, reference=ref, prefer_before=before, prefer_after=after)
+            if parsed is None:
+                keep = not KOSONGKAN_TANGGAL_INVALID and issue and _method not in ("placeholder", "blank")
+                out.append(v if keep else None)
+                if issue:
+                    label = "dipertahankan" if keep else "dikosongkan"
+                    issues[i].append(f"{col}: {issue} ({label})")
+            else:
+                out.append(parsed)
+                if issue:
+                    issues[i].append(f"{col}: {issue} (dikoreksi ke {parsed:%d/%m/%Y})")
+        done[col] = out
+        df[col] = pd.Series(out, index=df.index, dtype=object)
+
+    # Urutan: Tgl Terima -> Tgl Investigasi -> Tgl Mulai Rash -> lainnya
     if receive:
-        for i,v in enumerate(df[receive]):
-            parsed,method,issue=choose_date(v)
-            receive_values.append(parsed)
-            if issue and parsed is None: issues[i].append(f"{receive}: {issue}")
-        df[receive]=receive_values
-
+        run(receive)
     if inv:
-        inv_values=[]
-        for i,v in enumerate(df[inv]):
-            ref=receive_values[i] if receive and i < len(receive_values) else None
-            parsed,method,issue=choose_date(v,reference=ref,prefer_after=True)
-            inv_values.append(parsed)
-            if issue:
-                label="dikoreksi" if parsed else "dikosongkan"
-                issues[i].append(f"{inv}: {issue} ({label})")
-        df[inv]=inv_values
+        run(inv, refs=done.get(receive), after=True)
+    inv_refs = done.get(inv)
+    order = [c for c in date_cols if c in BEFORE_INV] + [c for c in date_cols if c not in BEFORE_INV]
+    for col in order:
+        if col in done:
+            continue
+        if col in AFTER_RASH and RASH_COL in done:
+            rash = done[RASH_COL]
+            refs = [r if _is_dt(r) else (inv_refs[i] if inv_refs else None) for i, r in enumerate(rash)]
+            run(col, refs=refs, after=True)
+        else:
+            run(col, refs=inv_refs, before=col in BEFORE_INV)
 
-    before_inv={"Tanggal Mulai Demam","Tanggal Mulai Rash","Tanggal Terima"}
-    after_rash={"Tanggal Ambil Spesimen Serum Darah","Tanggal Kirim Spesimen Serum Darah ke Lab",
-                "Tanggal Terima Spesimen Serum Darah di Lab","Tanggal Terima Hasil Spesimen Serum Darah",
-                "Tanggal Ambil Spesimen Urin","Tanggal Kirim Spesimen Urin"}
-    for col in date_cols:
-        if col in {inv,receive}: continue
-        vals=[]
-        for i,v in enumerate(df[col]):
-            ref=None; before=False; after=False
-            if inv and isinstance(df.iloc[i][inv],datetime):
-                ref=df.iloc[i][inv]; before=col in before_inv
-            if col in after_rash and "Tanggal Mulai Rash" in df.columns:
-                rash=df.iloc[i]["Tanggal Mulai Rash"]
-                if isinstance(rash,datetime): ref=rash; after=True; before=False
-            parsed,method,issue=choose_date(v,reference=ref,prefer_before=before,prefer_after=after)
-            vals.append(parsed)
-            if issue:
-                label="dikoreksi" if parsed else "dikosongkan"
-                issues[i].append(f"{col}: {issue} ({label})")
-        df[col]=vals
-
-    old=df[DATE_ISSUE_COL].tolist() if DATE_ISSUE_COL in df.columns else [None]*len(df)
-    df[DATE_ISSUE_COL]=[
-        "; ".join([x for x in ([str(old[i]).strip()] if old[i] not in (None,"") else []) + issues[i] if x]) or None
-        for i in range(len(df))
-    ]
+    old = df[DATE_ISSUE_COL].tolist() if DATE_ISSUE_COL in df.columns else [None] * n
+    merged = []
+    for i in range(n):
+        parts = []
+        o = old[i]
+        if o is not None and not (isinstance(o, float) and o != o) and str(o).strip():
+            parts.append(str(o).strip())
+        parts += [x for x in issues[i] if x not in parts]
+        merged.append("; ".join(parts) or None)
+    df[DATE_ISSUE_COL] = pd.Series(merged, index=df.index, dtype=object)
     return df
 
 
@@ -498,8 +530,6 @@ def read_linelist(file):
     """Baca sheet 'List Kasus' satu file provinsi.
 
     Return (DataFrame kolom Data Line, provinsi_dari_judul, kolom_tidak_ditemukan, baris_dibuang).
-    Membaca streaming dan berhenti saat template kosong dimulai, jadi aman untuk file yang
-    barisnya ditarik sampai 1.048.576.
     """
     if hasattr(file, "seek"):
         file.seek(0)
@@ -536,7 +566,6 @@ def read_linelist(file):
             raise ValueError("Sheet terlalu pendek: baris header tidak ditemukan")
     finally:
         wb.close()
-
     df = pd.DataFrame(records, columns=[KEY_TO_OUT[k] for k in SRC_KEYS], dtype=object)
     normalize_date_columns(df)
     missing = [KEY_TO_OUT[k] for k in SRC_KEYS if k not in colmap and k != NO_COL.lower()]
@@ -565,7 +594,7 @@ def detect_province(df, filename, header_prov):
 
 
 def fill_province(df, province):
-    """Isi kolom Provinsi (Otomatis) yang kosong / placeholder / error Excel (#ERROR!, #N/A) dengan provinsi file."""
+    """Isi kolom Provinsi (Otomatis) yang kosong / placeholder / error Excel dengan provinsi file."""
     if PROV_COL in df.columns and province:
         df[PROV_COL] = [
             province if (is_blank(v) or _text(v).startswith("#") or not match_province(_text(v))) else v
@@ -574,45 +603,33 @@ def fill_province(df, province):
     return df
 
 
-# ---- flag Tanggal Mulai Rash -------------------------------------------------
+# ---- flag Tanggal Mulai Rash ------------------------------------------------
 def rash_flag(v):
-    """Flag satu nilai Tanggal Mulai Rash. Return '' bila aman, selain itu salah satu FLAG_TYPES.
-
-    - kosong / '-' / placeholder           -> FLAG_BLANK
-    - teks yang bukan tanggal              -> FLAG_INVALID
-    - tanggal (datetime/date/teks/serial)  -> FLAG_LT bila tahun < RASH_MIN_YEAR
-    """
-    if v is None or v is pd.NaT or (isinstance(v, float) and v != v):
+    """'' bila aman, selain itu salah satu FLAG_TYPES."""
+    cands, method, _issue = parse_date_candidates(v)
+    if cands:
+        return FLAG_LT if cands[0].year < RASH_MIN_YEAR else ""
+    if method in ("blank", "placeholder") or is_blank(v):
         return FLAG_BLANK
-    if isinstance(v, str):
-        t = v.strip()
-        if is_blank(t) or t == "-":
-            return FLAG_BLANK
-        d = _parse_date_text(t)
-        if not isinstance(d, datetime):
-            return FLAG_INVALID
-        year = d.year
-    elif isinstance(v, date):  # datetime juga subclass date (termasuk pd.Timestamp)
-        year = v.year
-    elif isinstance(v, (int, float)) and not isinstance(v, bool):
-        try:
-            year = (EXCEL_EPOCH + timedelta(days=float(v))).year   # serial Excel
-        except (OverflowError, ValueError):
-            return FLAG_INVALID
-    else:
-        return FLAG_INVALID
-    return FLAG_LT if year < RASH_MIN_YEAR else ""
+    return FLAG_INVALID
 
 
 def flag_series(df):
     """Daftar flag per baris DataFrame (urutan sama dengan df)."""
     if RASH_COL not in df.columns:
         return [FLAG_BLANK] * len(df)
-    return [rash_flag(v) for v in df[RASH_COL]]
+    flags = [rash_flag(v) for v in df[RASH_COL]]
+    # Nilai rash yang tadinya teks tidak valid lalu dikosongkan tetap ditandai "tidak valid"
+    if DATE_ISSUE_COL in df.columns:
+        marker = f"{RASH_COL}:"
+        for i, note in enumerate(df[DATE_ISSUE_COL].tolist()):
+            if flags[i] == FLAG_BLANK and isinstance(note, str) and marker in note \
+                    and "placeholder" not in note.split(marker, 1)[1].split(";", 1)[0]:
+                flags[i] = FLAG_INVALID
+    return flags
 
 
 def count_flags(df):
-    """Counter jenis flag -> jumlah baris (baris aman tidak dihitung)."""
     return Counter(f for f in flag_series(df) if f)
 
 
@@ -640,7 +657,7 @@ def process_new_file(file, workdir):
     return rec
 
 
-# ---- data dasar (hasil gabungan minggu lalu) --------------------------------
+# ---- data dasar (hasil gabungan minggu lalu) ---------------------------------
 def coerce_dates(df):
     return normalize_date_columns(df)
 
@@ -648,12 +665,11 @@ def coerce_dates(df):
 def read_base(file):
     """Baca database dasar W41 (CSV / Excel) dan samakan nama kolomnya.
 
-    Untuk Excel, hanya sheet bernama ``Combined_Linelist`` atau
-    ``Combined_Linelist_2``, dst. yang dibaca. Ini mencegah sheet dashboard,
-    referensi, atau sheet lain ikut ter-concat secara tidak sengaja.
+    Untuk Excel, hanya sheet 'Combined_Linelist' (atau Combined_Linelist_2, dst.) yang dibaca.
     """
     if file.name.lower().endswith(".csv"):
-        df = pd.read_csv(file, dtype=str, encoding="utf-8-sig")
+        df = pd.read_csv(file, dtype=str, encoding="utf-8-sig", keep_default_na=False)
+        df = df.replace({"": None})
     else:
         sheets = pd.read_excel(file, sheet_name=None, dtype=object, engine=BASE_ENGINE)
         combined = [
@@ -661,7 +677,6 @@ def read_base(file):
             if re.fullmatch(r"Combined_Linelist(?:_\d+)?", str(name).strip(), flags=re.I)
         ]
         if not combined:
-            # Fallback for a simple one-sheet database exported manually.
             if len(sheets) == 1:
                 combined = list(sheets.values())
             else:
@@ -674,7 +689,8 @@ def read_base(file):
     for c in df.columns:
         target = _BASE_LOOKUP.get(re.sub(r"\s+", " ", str(c)).strip().lower())
         if target and target not in seen:
-            rename[c], _ = target, seen.add(target)
+            rename[c] = target
+            seen.add(target)
     df = df.rename(columns=rename)
     if "Nomor EPID" not in df.columns or PROV_COL not in df.columns:
         raise ValueError(
@@ -682,15 +698,13 @@ def read_base(file):
             "'Provinsi (Otomatis)' tidak ada. Gunakan W41 Untouched Data "
             "atau file hasil unduhan aplikasi ini."
         )
-    df = df.drop(columns=[FLAG_COL], errors="ignore")   # flag lama dibuang; dihitung ulang
+    df = df.drop(columns=[FLAG_COL], errors="ignore")  # flag lama dibuang; dihitung ulang
     df = df.astype(object).where(df.notna(), None)
     return coerce_dates(df)
 
-def split_base(df):
-    """Pecah data dasar per provinsi (berdasarkan kolom Provinsi (Otomatis)).
 
-    Return list (provinsi | None, catatan, label, sub_df).
-    """
+def split_base(df):
+    """Pecah data dasar per provinsi. Return list (provinsi | None, catatan, label, sub_df)."""
     key = df[PROV_COL].map(lambda v: "" if is_blank(v) else _text(v))
     groups = []
     for value, sub in df.groupby(key, sort=False):
@@ -699,7 +713,6 @@ def split_base(df):
             groups.append((prov, "dari data dasar", prov, sub))
         else:
             groups.append((None, "provinsi kosong/tidak dikenali - pilih manual", value or "(kosong)", sub))
-    # gabungkan grup yang menunjuk provinsi sama (mis. 'Aceh' dan 'ACEH')
     merged = {}
     for prov, note, label, sub in groups:
         k = prov or f"?{label}"
@@ -708,23 +721,20 @@ def split_base(df):
 
 
 def load_base(file, workdir):
-    """Muat data dasar. Return (records_provinsi, DataFrame_NAR | None).
-
-    Baris dengan kolom 'Sumber Data' = NAR (dari hasil gabungan minggu lalu) dipisahkan: tidak ikut
-    mekanisme 'ganti per provinsi', tetap berstatus NAR sampai file NAR baru diunggah.
-    """
+    """Muat data dasar. Return (records_provinsi, DataFrame_NAR | None)."""
     df = read_base(file)
     nar_df = None
     if SOURCE_COL in df.columns:
         is_nar = df[SOURCE_COL].map(lambda v: _text(v).upper() == SOURCE_NAR)
         if is_nar.any():
-            nar_df = df[is_nar].drop(columns=[SOURCE_COL]).reindex(columns=FULL_LAYOUT).reset_index(drop=True)
+            keep_cols = FULL_LAYOUT + ([DATE_ISSUE_COL] if DATE_ISSUE_COL in df.columns else [])
+            nar_df = df[is_nar].drop(columns=[SOURCE_COL]).reindex(columns=keep_cols).reset_index(drop=True)
         df = df[~is_nar].drop(columns=[SOURCE_COL])
     recs = []
     for prov, note, label, sub in split_base(df):
         sub = sub.reset_index(drop=True)
         if prov:
-            sub[PROV_COL] = prov  # samakan penulisan
+            sub[PROV_COL] = prov
         recs.append(_save_record(sub, workdir, f"{file.name} :: {label}", file.size,
                                  "Data dasar", prov, "data dasar", note))
     del df
@@ -732,7 +742,7 @@ def load_base(file, workdir):
     return recs, nar_df
 
 
-# ---- aktivasi & penggantian per provinsi ------------------------------------
+# ---- aktivasi & penggantian per provinsi -------------------------------------
 def activate(rec, records):
     """Aktifkan record; buang semua data lama (aktif) milik provinsi yang sama."""
     rec["status"] = "ok"
@@ -757,7 +767,6 @@ def active_records(records):
 # ============================================================================
 # LANGKAH 3 - NAR
 # ============================================================================
-# Kolom Data Line -> nama kolom NAR (huruf kecil). Kolom NAR lain tidak diambil.
 KAB_COL = "Kabupaten (Mulai_mencari_dengan_mengetik_nama_Kabupaten/Kota)"
 NAR_DIRECT = {
     "Nomor EPID": "nomor epid",
@@ -794,7 +803,6 @@ NAR_DIRECT = {
 NAR_VAX_DATES = ["tgl terakhir vaksin mr1", "tgl terakhir vaksin mr2", "tgl terakhir vaksin mr bias",
                  "tgl terakhir vaksin imunisasi tambahan (ori, bian, crash program)"]
 VAX_COL = "Tanggal Vaksin MR terakhir"
-# Spesimen 1 / 2 NAR -> blok serum / urin Data Line (berdasarkan kolom 'Jenis' spesimen)
 NAR_SERUM = {
     "Tanggal Ambil Spesimen Serum Darah": "tgl ambil",
     "Tanggal Kirim Spesimen Serum Darah ke Lab": "tgl kirim",
@@ -806,7 +814,6 @@ NAR_SERUM = {
 }
 NAR_URINE = {"Tanggal Ambil Spesimen Urin": "tgl ambil", "Tanggal Kirim Spesimen Urin": "tgl kirim"}
 NAR_REQUIRED = ("nomor epid", "tgl mulai rash")
-NAR_DATE_OUT = [c for c in SRC_COLUMNS if c.startswith("Tanggal")]
 
 
 class _RowParser(HTMLParser):
@@ -837,7 +844,7 @@ class _RowParser(HTMLParser):
 
 
 def _iter_html_rows(file):
-    """Hasilkan (punya_th, [teks sel]) per <tr> dari file HTML (.xls bergaya HTML). Streaming."""
+    """Hasilkan (punya_th, [teks sel]) per <tr> dari file HTML (.xls bergaya HTML)."""
     file.seek(0)
     try:
         from lxml import etree
@@ -881,7 +888,7 @@ def _sniff_kind(file):
 
 
 def _iter_nar_cells(file):
-    """Hasilkan baris NAR sebagai list teks/nilai: pertama baris header, lalu baris data."""
+    """Hasilkan baris NAR sebagai list nilai: pertama baris header, lalu baris data."""
     kind = _sniff_kind(file)
     if kind == "html":
         header_seen = False
@@ -919,42 +926,19 @@ def _nar_val(v):
     return v
 
 
-@lru_cache(maxsize=65536)
-def _parse_date_text(t):
-    """'dd-mm-yyyy' / 'dd/mm/yyyy' / 'yyyy-mm-dd' -> datetime; selain itu kembalikan teks aslinya."""
-    m = re.fullmatch(r"(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})", t)
-    parts = (int(m[3]), int(m[2]), int(m[1])) if m else None
-    if parts is None:
-        m = re.match(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T].*)?$", t)
-        parts = (int(m[1]), int(m[2]), int(m[3])) if m else None
-    if parts is None or parts[0] < 1900:
-        return t
-    try:
-        return datetime(*parts)
-    except ValueError:
-        return t
-
-
 def _to_datetime(v):
-    """Nilai sel -> datetime bila bisa dibaca sebagai tanggal; selain itu kembalikan apa adanya."""
-    if isinstance(v, datetime):
-        return v
-    if isinstance(v, date):
-        return datetime(v.year, v.month, v.day)
-    if isinstance(v, str):
-        return _parse_date_text(v)
-    if isinstance(v, (int, float)) and not isinstance(v, bool) and 36526 <= v <= 73050:
-        return EXCEL_EPOCH + timedelta(days=float(v))
-    return v
+    """Nilai sel -> datetime bila terbaca; selain itu kembalikan apa adanya (tidak dibuang)."""
+    cands, _m, _i = parse_date_candidates(v)
+    return cands[0] if len(cands) == 1 else v   # ambigu diserahkan ke normalize_date_columns
 
 
 def nar_rash_ok(v):
-    """True bila Tgl Mulai Rash ADA (tidak kosong), terbaca sebagai tanggal, dan tahunnya >= RASH_MIN_YEAR."""
+    """True bila Tgl Mulai Rash terisi, terbaca sebagai tanggal, dan tahunnya >= RASH_MIN_YEAR."""
     v = _nar_val(v)
     if v is None:
         return False
-    d = _to_datetime(v)
-    return isinstance(d, datetime) and d.year >= RASH_MIN_YEAR
+    cands, _m, _i = parse_date_candidates(v)
+    return bool(cands) and cands[0].year >= RASH_MIN_YEAR
 
 
 def _map_nar_row(cells, idx):
@@ -964,11 +948,9 @@ def _map_nar_row(cells, idx):
         return _nar_val(cells[i]) if i is not None and i < len(cells) else None
 
     out = {c: get(n) for c, n in NAR_DIRECT.items()}
-
-    # Spesimen 1 / 2: ambil spesimen serum pertama dan spesimen urin pertama
     serum_done = urin_done = False
     for k in (1, 2):
-        jenis = (get(f"spesimen {k} jenis") or "").lower()
+        jenis = str(get(f"spesimen {k} jenis") or "").lower()
         if "serum" in jenis and not serum_done:
             serum_done = True
             for col, suffix in NAR_SERUM.items():
@@ -980,21 +962,13 @@ def _map_nar_row(cells, idx):
             hasil = [f"{lab}: {v}" for lab, v in (("Campak", get(f"spesimen {k} hasil campak")),
                                                   ("Rubella", get(f"spesimen {k} hasil rubela"))) if v]
             out["Hasil Spesimen Urin"] = "; ".join(hasil) or None
-
-    # tanggal -> datetime (teks yang bukan tanggal valid dibiarkan apa adanya)
-    for col in NAR_DATE_OUT:
-        if out.get(col) is not None:
-            out[col] = _to_datetime(out[col])
-
     # Tanggal Vaksin MR terakhir = paling baru dari 4 kolom vaksin NAR
-    vax = [d for d in (_to_datetime(get(n)) for n in NAR_VAX_DATES) if isinstance(d, datetime)]
+    vax = [d for d in (_to_datetime(get(n)) for n in NAR_VAX_DATES) if _is_dt(d)]
     out[VAX_COL] = max(vax) if vax else None
-
     for col in ("Tahun", "Bulan"):
         v = out.get(col)
         if isinstance(v, str) and v.isdigit():
             out[col] = int(v)
-
     prov = out.get(PROV_COL)
     if prov is not None:
         out[PROV_COL] = match_province(_text(prov)) or prov
@@ -1002,12 +976,7 @@ def _map_nar_row(cells, idx):
 
 
 def read_nar(file):
-    """Baca file tarikan NAR (.xls bergaya HTML / .xlsx / .csv).
-
-    Return (DataFrame 46 kolom Data Line, total_baris_di_file, warning_rash, kolom_NAR_tidak_ditemukan).
-    Semua baris data NAR tetap diolah. Tgl Mulai Rash kosong, tidak valid, atau tahun
-    < RASH_MIN_YEAR hanya dihitung sebagai warning. Kolom 'No' dinomori ulang 1..N.
-    """
+    """Baca file tarikan NAR. Return (DataFrame, total_baris, warning_rash, kolom_NAR_tidak_ditemukan)."""
     it = _iter_nar_cells(file)
     header = next(it, None)
     if header is None:
@@ -1019,21 +988,16 @@ def read_nar(file):
     if absent:
         raise ValueError("Kolom NAR tidak ditemukan: " + ", ".join(absent))
     rash_i = idx["tgl mulai rash"]
-
     records, total, rash_warnings = [], 0, 0
     min_cells = max(5, len(header) // 2)
     for cells in it:
         if len(cells) < min_cells or all(_nar_val(c) is None for c in cells):
-            continue    # baris judul / catatan / kosong; bukan record data
+            continue
         total += 1
-
-        # Warning saja: record tetap diproses walaupun rash kosong/tidak valid/< batas tahun.
         rash_value = cells[rash_i] if rash_i < len(cells) else None
         if not nar_rash_ok(rash_value):
             rash_warnings += 1
-
         records.append(_map_nar_row(cells, idx))
-
     wanted = set(NAR_DIRECT.values()) | set(NAR_VAX_DATES)
     missing = sorted(n for n in wanted if n not in idx)
     df = pd.DataFrame(records, columns=FULL_LAYOUT, dtype=object)
@@ -1051,7 +1015,6 @@ def _save_nar(df, workdir, name, size, total=None, dropped=0, missing=None):
 
 
 def process_nar(file, workdir):
-    """Proses file NAR -> info (data tersimpan sebagai pickle)."""
     df, total, rash_warnings, missing = read_nar(file)
     info = _save_nar(df, workdir, file.name, file.size, total, rash_warnings, missing)
     del df
@@ -1061,24 +1024,25 @@ def process_nar(file, workdir):
 
 # ---- keluaran ---------------------------------------------------------------
 def output_columns(records):
-    """Kolom hasil = 46 kolom Data Line, 'Sumber Data', 'Flag Tgl Rash', lalu kolom ekstra dari data dasar."""
+    """Kolom hasil = 46 kolom Data Line, 'Sumber Data', 'Flag Tgl Rash', lalu kolom ekstra."""
     extras = []
     for r in records:
         for c in r["columns"]:
             if c not in FULL_LAYOUT and c not in (SOURCE_COL, FLAG_COL) and c not in extras:
                 extras.append(c)
+    if DATE_ISSUE_COL not in extras:
+        extras.append(DATE_ISSUE_COL)
     return FULL_LAYOUT + [SOURCE_COL, FLAG_COL] + extras, extras
 
 
-def iter_frames(records, columns, for_csv=False, nar=None, only_flagged=False):
-    """DataFrame per record (satu per satu), kolom seragam, 'No' berlanjut 1..N.
+def _date_cols(columns):
+    return [c for c in columns if canon(c).startswith("tanggal")]
 
-    Baris provinsi lebih dulu, lalu (bila ada) baris NAR di-append di bawahnya.
-    'Flag Tgl Rash' selalu dihitung ulang dari kolom Tanggal Mulai Rash.
-    only_flagged=True: hanya baris ter-flag (kolom 'No' tetap nomor urut di data gabungan lengkap).
-    """
+
+def iter_frames(records, columns, for_csv=False, nar=None, only_flagged=False):
+    """DataFrame per record, kolom seragam, 'No' berlanjut 1..N. NAR di bawah."""
     counter = 1
-    date_cols = [c for c in columns if canon(c).startswith("tanggal") or _first_line_key(c).startswith("tanggal")]
+    date_cols = _date_cols(columns)
     sources = [(rec["path"], SOURCE_PROV) for rec in records]
     if nar:
         sources.append((nar["path"], SOURCE_NAR))
@@ -1094,7 +1058,7 @@ def iter_frames(records, columns, for_csv=False, nar=None, only_flagged=False):
                 continue
         if for_csv:
             for c in date_cols:
-                df[c] = [v.strftime("%Y-%m-%d") if hasattr(v, "strftime") and not pd.isna(v) else v for v in df[c]]
+                df[c] = [v.strftime("%Y-%m-%d") if _is_dt(v) or isinstance(v, date) else v for v in df[c]]
         yield df
 
 
@@ -1108,14 +1072,28 @@ def build_csv(records, out_path, nar=None):
     return total
 
 
+def _xl_value(v):
+    """Nilai aman untuk xlsxwriter: NaT/NaN -> None, Timestamp -> datetime."""
+    if v is None:
+        return None
+    if isinstance(v, pd.Timestamp):
+        return None if pd.isna(v) else v.to_pydatetime()
+    if isinstance(v, float) and v != v:
+        return None
+    if v is pd.NaT:
+        return None
+    return v
+
+
 def build_xlsx(records, out_path, nar=None, only_flagged=False):
     import xlsxwriter
-
     columns, _ = output_columns(records)
+    date_idx = {i for i, c in enumerate(columns) if canon(c).startswith("tanggal")}
     wb = xlsxwriter.Workbook(
         out_path,
         {"constant_memory": True, "nan_inf_to_errors": True, "default_date_format": DATE_DISPLAY_FORMAT},
     )
+    date_fmt = wb.add_format({"num_format": DATE_DISPLAY_FORMAT})
     base_title = "Baris_Flag_Rash" if only_flagged else "Combined_Linelist"
     state = {"ws": None, "row": 0, "n": 0}
 
@@ -1129,21 +1107,26 @@ def build_xlsx(records, out_path, nar=None, only_flagged=False):
     new_sheet()
     total = 0
     for df in iter_frames(records, columns, nar=nar, only_flagged=only_flagged):
-        values = df.astype(object).where(df.notna(), None)
-        for row in values.itertuples(index=False, name=None):
+        for row in df.itertuples(index=False, name=None):
             if state["row"] > EXCEL_MAX_DATA_ROWS:
                 new_sheet()
-            state["ws"].write_row(state["row"], 0, row)
+            ws, r = state["ws"], state["row"]
+            for j, v in enumerate(row):
+                v = _xl_value(v)
+                if v is None:
+                    continue
+                if j in date_idx and isinstance(v, (datetime, date)):
+                    ws.write_datetime(r, j, v, date_fmt)
+                else:
+                    ws.write(r, j, v)
             state["row"] += 1
         total += len(df)
-        del values
         gc.collect()
     wb.close()
     return total, state["n"]
 
 
 def flag_summary_rows(records, nar=None):
-    """Baris ringkasan flag per provinsi (dan NAR): hanya yang punya flag."""
     rows = []
     for rec in records:
         f = rec.get("flags") or {}
@@ -1241,7 +1224,7 @@ def _process_batch(files):
                 else:
                     rec["detail"] = f"Perlu dipilih manual: {rec['note']}"
                 done.add((file.name, file.size))
-            except Exception as exc:  # noqa: BLE001  (sheet tidak ada, file rusak, dll.)
+            except Exception as exc:  # noqa: BLE001
                 rec = _fail(file, exc)
         records.append(rec)
     progress.empty()
@@ -1287,17 +1270,15 @@ def _pending_form(records):
 def main():
     st.set_page_config(page_title="Updater Database W41 per Provinsi", layout="wide")
     _init_state()
-
     st.title("Updater Database W41 per Provinsi")
+    aturan = ("dikosongkan" if KOSONGKAN_TANGGAL_INVALID else "dibiarkan apa adanya")
     st.write(
         f"Gunakan **W41 Untouched Data** sebagai database dasar. Setelah itu unggah file Excel provinsi "
         f"terbaru (.xlsx / .xlsm). Hanya sheet '{SHEET_NAME}' dan kolom format Data Line yang dibaca. "
         "Jika file YOGYAKARTA diunggah, seluruh baris lama YOGYAKARTA akan **diganti utuh** oleh data "
         "terbaru, sedangkan semua provinsi lain tetap sama seperti di W41. "
-        "Semua kolom tanggal dibersihkan sebelum replace/append. Nilai valid disimpan sebagai tanggal Excel "
-        "dengan format dd/mm/yyyy; format US, nama bulan Indonesia/Inggris, dan tanggal ambigu ditangani "
-        "menggunakan kronologi. Nilai tanggal yang tidak dapat diperbaiki dikosongkan dari kolom tanggal "
-        f"dan dicatat pada kolom '{DATE_ISSUE_COL}'."
+        "Semua kolom tanggal dibaca ulang dan disimpan sebagai tanggal Excel (dd/mm/yyyy). "
+        f"Nilai tanggal yang tidak dapat dibaca {aturan} dan dicatat pada kolom '{DATE_ISSUE_COL}'."
     )
 
     records = st.session_state.records
@@ -1312,7 +1293,7 @@ def main():
             st.session_state.base_key += 1
             st.rerun()
 
-    st.subheader("Langkah 2: unggah file provinsi terbaru" if records else "Langkah 2: unggah file provinsi terbaru")
+    st.subheader("Langkah 2: unggah file provinsi terbaru")
     files = st.file_uploader("Unggah file Excel provinsi terbaru", type=["xlsx", "xlsm"],
                              accept_multiple_files=True, key=f"uploader_{st.session_state.uploader_key}")
     if files and st.button("Proses file", type="primary"):
@@ -1381,10 +1362,10 @@ def main():
     ok = active_records(records)
     if ok or nar:
         _, extras = output_columns(ok)
-        if extras:
-            st.info("Data dasar punya kolom tambahan (mis. hasil cleaning) yang dipertahankan: "
-                    f"{', '.join(extras)}. Untuk provinsi yang diganti dan baris NAR, kolom ini akan kosong.")
-
+        extras_info = [c for c in extras if c != DATE_ISSUE_COL]
+        if extras_info:
+            st.info("Data dasar punya kolom tambahan yang dipertahankan: "
+                    f"{', '.join(extras_info)}. Untuk provinsi yang diganti dan baris NAR, kolom ini akan kosong.")
         n_prov = sum(r["rows"] for r in ok)
         n_nar = nar["rows"] if nar else 0
         flag_rows = flag_summary_rows(ok, nar)
@@ -1407,7 +1388,6 @@ def main():
 
         st.subheader("Unduh Hasil Penggabungan")
         col1, col2, col3 = st.columns(3)
-
         with col1:
             if st.button("1. Siapkan file CSV (cepat, disarankan)"):
                 with st.spinner("Menyusun CSV..."):
@@ -1420,7 +1400,6 @@ def main():
                 with open(info["path"], "rb") as fh:
                     st.download_button(f"Unduh CSV ({info['rows']:,} baris, {size_mb:,.1f} MB)", data=fh,
                                        file_name="Linelist_Combined.csv", mime="text/csv", type="primary")
-
         with col2:
             if st.button("2. Siapkan file Excel (.xlsx) - lebih lama"):
                 with st.spinner("Menyusun Excel... data besar bisa memakan beberapa menit"):
@@ -1437,7 +1416,6 @@ def main():
                         f"Unduh Excel ({info['rows']:,} baris, {size_mb:,.1f} MB)", data=fh,
                         file_name="Linelist_Combined.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
         with col3:
             if n_flag and st.button("3. Siapkan daftar baris ter-flag (.xlsx)"):
                 with st.spinner("Menyusun daftar baris ter-flag..."):
